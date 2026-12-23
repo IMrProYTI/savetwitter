@@ -169,34 +169,57 @@ fn normalize_id(value: &str) -> Result<String> {
 
 async fn fetch_post(client: &Client, post_id: &str) -> Result<Value> {
     let endpoint = format!("https://api.fxtwitter.com/i/status/{post_id}");
-    let response = client
-        .get(endpoint)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("Could not reach the FxTwitter API")?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("FxTwitter returned HTTP {status} while looking up post {post_id}");
-    }
-    let envelope: Value = response
-        .json()
-        .await
-        .context("FxTwitter returned a response that was not valid JSON")?;
-    if let Some(code) = envelope.get("code").and_then(Value::as_u64) {
-        if code != 200 {
-            let message = envelope
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown API error");
-            bail!("FxTwitter could not retrieve post {post_id}: {message} (code {code})");
+    const MAX_ATTEMPTS: u32 = 3;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let response = client
+            .get(&endpoint)
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .await
+            .context("Could not reach the FxTwitter API")?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+        {
+            if attempt + 1 < MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(300 * (1 << attempt))).await;
+                continue;
+            }
         }
+        if !status.is_success() {
+            bail!(
+                "FxTwitter returned HTTP {status} after {MAX_ATTEMPTS} attempts while looking up post {post_id}"
+            );
+        }
+
+        let envelope: Value = response
+            .json()
+            .await
+            .context("FxTwitter returned a response that was not valid JSON")?;
+        if let Some(code) = envelope.get("code").and_then(Value::as_u64) {
+            if code != 200 {
+                if matches!(code, 404 | 429 | 500..=599) && attempt + 1 < MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(300 * (1 << attempt))).await;
+                    continue;
+                }
+                let message = envelope
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown API error");
+                bail!("FxTwitter could not retrieve post {post_id}: {message} (code {code})");
+            }
+        }
+
+        return envelope
+            .get("tweet")
+            .or_else(|| envelope.get("status"))
+            .cloned()
+            .with_context(|| format!("FxTwitter response contained no post data for {post_id}"));
     }
-    envelope
-        .get("tweet")
-        .or_else(|| envelope.get("status"))
-        .cloned()
-        .with_context(|| format!("FxTwitter response contained no post data for {post_id}"))
+
+    unreachable!("attempt loop always returns or reports an error")
 }
 
 fn extract_media(post: &Value) -> Result<Vec<MediaItem>> {
